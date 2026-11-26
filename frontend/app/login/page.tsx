@@ -2,12 +2,24 @@
 
 // frontend/app/login/page.tsx
 import { Radar } from 'lucide-react';
-import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 import { apiService } from '../../src/services/api';
 
+/**
+ * Only follow ?next= to a page of this app (no open redirect). It is resolved as a URL, the
+ * way the browser will, which also catches "//evil.example" or "/<tab>/evil.example".
+ */
+function safeNext(next: string | null): string {
+  if (!next) return '/';
+  try {
+    const url = new URL(next, window.location.origin);
+    return url.origin === window.location.origin ? url.pathname + url.search + url.hash : '/';
+  } catch {
+    return '/';
+  }
+}
+
 export default function LoginPage() {
-  const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -19,7 +31,7 @@ export default function LoginPage() {
     setError(null);
     try {
       await apiService.login(email, password);
-      router.replace('/');
+      window.location.assign(safeNext(new URLSearchParams(window.location.search).get('next')));
     } catch {
       setError('That email and password did not match.');
     } finally {

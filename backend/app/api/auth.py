@@ -2,14 +2,16 @@
 import re
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.config import settings
 from ..core.database import get_db
 from ..core.security import (
+    SESSION_COOKIE,
     Principal,
     create_access_token,
     hash_password,
@@ -69,18 +71,49 @@ class UserOut(BaseModel):
         from_attributes = True
 
 
-@router.post("/token", response_model=TokenResponse)
-async def login(form: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
-    email = form.username.strip().lower()
+class SessionLogin(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=200)
+
+
+async def _authenticate(db: AsyncSession, email: str, password: str) -> User:
+    email = email.strip().lower()
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     # verify_password runs a dummy hash when user is None -> no user-enumeration via timing
-    if not verify_password(form.password, user.hashed_password if user else None) or not user.is_active:
+    if not verify_password(password, user.hashed_password if user else None) or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    return user
+
+
+@router.post("/token", response_model=TokenResponse)
+async def login(form: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
+    """Bearer token for scripts and API clients."""
+    user = await _authenticate(db, form.username, form.password)
     return TokenResponse(access_token=create_access_token(user.id, user.role))
+
+
+@router.post("/session", status_code=204)
+async def create_session(body: SessionLogin, response: Response, db: AsyncSession = Depends(get_db)):
+    """Browser login: the token goes into an httpOnly cookie that page scripts cannot read."""
+    user = await _authenticate(db, body.email, body.password)
+    response.set_cookie(
+        SESSION_COOKIE,
+        create_access_token(user.id, user.role, minutes=settings.session_expire_minutes),
+        max_age=settings.session_expire_minutes * 60,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path="/",
+    )
+
+
+@router.post("/logout", status_code=204)
+async def logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, secure=settings.cookie_secure, samesite="lax")
 
 
 @router.get("/me")

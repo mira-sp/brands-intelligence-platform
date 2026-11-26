@@ -27,10 +27,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _bucket(path: str) -> Tuple[str, int]:
-        if path.startswith("/auth/token"):
+        if path.startswith(("/auth/token", "/auth/session")):
             return "login", settings.rate_limit_login_per_minute
-        if path.startswith("/ml"):
-            return "ml", settings.rate_limit_ml_per_minute
         return "default", settings.rate_limit_default_per_minute
 
     async def dispatch(self, request: Request, call_next):

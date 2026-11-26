@@ -1,8 +1,10 @@
 # backend/app/core/security.py
 """Authentication & authorization.
 
-Two ways to authenticate:
-  * ``Authorization: Bearer <JWT>`` - issued by ``POST /auth/token`` for user accounts
+Three ways to authenticate:
+  * Session cookie (httpOnly)       - set by ``POST /auth/session``, used by the web app.
+                                      Writes must also send the ``X-CSRF-Protection: 1`` header.
+  * ``Authorization: Bearer <JWT>`` - issued by ``POST /auth/token`` for scripts / API clients
   * ``X-API-Key: <key>``            - service-to-service, grants the "admin" role
 
 Use ``Depends(require_role("admin", "analyst"))`` or ``Depends(require_user)`` on endpoints.
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Security, status
+from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -30,6 +32,10 @@ _DUMMY_HASH = pwd_context.hash(secrets.token_urlsafe(16))
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 _oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token", auto_error=False)
+
+SESSION_COOKIE = "bip_session"
+CSRF_HEADER = "X-CSRF-Protection"
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 @dataclass
@@ -50,13 +56,13 @@ def verify_password(password: str, hashed: Optional[str]) -> bool:
     return pwd_context.verify(password, hashed)
 
 
-def create_access_token(user_id: str, role: str) -> str:
+def create_access_token(user_id: str, role: str, minutes: Optional[int] = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
         "role": role,
         "iat": now,
-        "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
+        "exp": now + timedelta(minutes=minutes or settings.access_token_expire_minutes),
         "type": "access",
     }
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
@@ -70,6 +76,7 @@ _UNAUTHORIZED = HTTPException(
 
 
 async def require_user(
+    request: Request,
     token: Optional[str] = Depends(_oauth2_scheme),
     api_key: Optional[str] = Security(_api_key_header),
     db: AsyncSession = Depends(get_db),
@@ -82,6 +89,12 @@ async def require_user(
             return Principal(id="service", email="service", role="admin")
         raise _UNAUTHORIZED
 
+    if not token:
+        token = request.cookies.get(SESSION_COOKIE)
+        # Browsers attach cookies automatically, so writes must also carry a custom header.
+        # A cross-origin page can only add one after a CORS preflight, which we restrict.
+        if token and request.method not in _SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing CSRF header")
     if not token:
         raise _UNAUTHORIZED
     try:

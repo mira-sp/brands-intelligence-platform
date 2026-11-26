@@ -1,7 +1,7 @@
 # backend/app/core/database.py
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.ext.declarative import declarative_base
-from typing import AsyncGenerator, Optional, Union
+from typing import AsyncGenerator
 import logging
 from fastapi import HTTPException
 from .config import settings
@@ -30,33 +30,6 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 Base = declarative_base()
-
-# Optional services with specific types
-redis_client = None  # Will be redis.Redis or None
-es_client = None     # Will be AsyncElasticsearch or None  
-clickhouse_client = None  # Will be Client or None
-
-if settings.use_redis:
-    try:
-        import redis.asyncio as redis
-        redis_client = redis.from_url(settings.redis_url, decode_responses=True)
-        logger.info("Redis client initialized")
-    except Exception as e:
-        logger.warning(f"Redis not available: {e}")
-
-try:
-    from elasticsearch import AsyncElasticsearch
-    es_client = AsyncElasticsearch([settings.elasticsearch_url])
-    logger.info("Elasticsearch client initialized")
-except Exception as e:
-    logger.warning(f"Elasticsearch not available: {e}")
-
-try:
-    from clickhouse_driver import Client
-    clickhouse_client = Client.from_url(settings.clickhouse_url)
-    logger.info("ClickHouse client initialized")
-except Exception as e:
-    logger.warning(f"ClickHouse not available: {e}")
 
 # Database Dependency
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

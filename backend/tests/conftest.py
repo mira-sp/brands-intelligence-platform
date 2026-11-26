@@ -1,5 +1,5 @@
 # backend/tests/conftest.py
-"""Test setup: throwaway SQLite DB, known secrets, no Redis, no real AI calls."""
+"""Test setup: throwaway SQLite DB, known secrets, no real AI calls."""
 import asyncio
 import os
 import tempfile
@@ -10,14 +10,12 @@ _DB = os.path.join(tempfile.mkdtemp(), "test.db").replace("\\", "/")
 os.environ.update({
     "DEBUG": "true",
     "DATABASE_URL": f"sqlite+aiosqlite:///{_DB}",
-    "USE_REDIS": "false",
     "SECRET_KEY": "test-secret-key-" + "x" * 32,
     "API_KEY": "test-service-key-123456",
     "ADMIN_EMAIL": "admin@example.com",
     "ADMIN_PASSWORD": "correct-horse-battery",
     "RATE_LIMIT_LOGIN_PER_MINUTE": "1000",
     "RATE_LIMIT_DEFAULT_PER_MINUTE": "10000",
-    "RATE_LIMIT_ML_PER_MINUTE": "10000",
 })
 
 from fastapi.testclient import TestClient  # noqa: E402

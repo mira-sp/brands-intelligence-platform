@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
-const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// The browser talks to the API through this app (/backend/* is proxied), so the session
+// cookie stays first-party and no CORS is needed. Set BACKEND_URL where the API runs.
+const backendUrl = process.env.BACKEND_URL ?? "http://127.0.0.1:8000";
 
 const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
@@ -14,7 +16,7 @@ const securityHeaders = [
       "script-src 'self' 'unsafe-inline'" + (process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : ""),
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob:",
-      `connect-src 'self' ${apiUrl} ${apiUrl.replace(/^http/, "ws")}`,
+      "connect-src 'self'",
       "frame-ancestors 'none'",
       "base-uri 'self'",
       "form-action 'self'",
@@ -28,6 +30,9 @@ const nextConfig: NextConfig = {
   // change the standalone layout (server.js must land in .next/standalone/).
   outputFileTracingRoot: __dirname,
   poweredByHeader: false,
+  async rewrites() {
+    return [{ source: "/backend/:path*", destination: `${backendUrl}/:path*` }];
+  },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },

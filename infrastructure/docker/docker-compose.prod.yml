@@ -1,7 +1,8 @@
 # infrastructure/docker/docker-compose.prod.yml
 # Production stack. Requires infrastructure/docker/.env (see .env.example).
-# backend/frontend are bound to 127.0.0.1 - put a TLS-terminating reverse proxy
-# (nginx, Caddy, Traefik) in front of them. Postgres/Redis are not published at all.
+# Only the frontend is published (on 127.0.0.1): put a TLS-terminating reverse proxy
+# (nginx, Caddy, Traefik) in front of it. The browser reaches the API through the
+# frontend's /backend proxy, so the backend and Postgres are not published at all.
 
 x-hardening: &hardening
   restart: unless-stopped
@@ -28,15 +29,6 @@ services:
       timeout: 5s
       retries: 5
 
-  redis:
-    <<: *hardening
-    image: redis:7-alpine
-    cap_add: [CHOWN, SETGID, SETUID]
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env} --rename-command FLUSHALL "" --rename-command CONFIG ""
-    volumes:
-      - redis_data:/data
-    networks: [internal]
-
   backend:
     <<: *hardening
     build:
@@ -47,9 +39,6 @@ services:
       - /tmp
     volumes:
       - backend_logs:/app/logs
-      - model_cache:/app/model_cache
-    ports:
-      - "127.0.0.1:8000:8000"
     environment:
       - DEBUG=false
       - SQL_ECHO=false
@@ -57,20 +46,21 @@ services:
       - API_KEY=${API_KEY:-}
       - ADMIN_EMAIL=${ADMIN_EMAIL:-}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:?set CORS_ORIGINS in .env}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # Only needed if other sites call the API directly from a browser
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
       - DATABASE_URL=postgresql+asyncpg://brand_app:${POSTGRES_PASSWORD}@postgres:5432/brand_intelligence
-      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      # Only trust X-Forwarded-For from your reverse proxy, as seen from inside the
-      # container (host proxy -> usually the Docker bridge gateway, e.g. 172.17.0.1).
-      # Without this, rate limiting sees every client as the proxy's IP. Never use "*".
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
-      - HF_HOME=/app/model_cache
+      # Every browser request arrives from the frontend container, so trust exactly its
+      # X-Forwarded-For (which carries the client IP set by your reverse proxy). Otherwise
+      # rate limiting would put all users in one bucket. Never use "*".
+      - FORWARDED_ALLOW_IPS=172.30.0.10
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_started
-    networks: [internal, public]
+    networks:
+      internal:
+      public:
+        ipv4_address: 172.30.0.20
 
   frontend:
     <<: *hardening
@@ -79,7 +69,7 @@ services:
       dockerfile: Dockerfile
       target: production
       args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?set NEXT_PUBLIC_API_URL in .env}
+        BACKEND_URL: http://backend:8000
     read_only: true
     tmpfs:
       - /tmp
@@ -88,15 +78,18 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on:
       - backend
-    networks: [public]
+    networks:
+      public:
+        ipv4_address: 172.30.0.10
 
 networks:
   internal:
     internal: true
   public:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   postgres_data:
-  redis_data:
   backend_logs:
-  model_cache:

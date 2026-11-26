@@ -9,14 +9,9 @@ def test_public_endpoints(client):
     assert client.get("/").status_code == 200
 
 
-@pytest.mark.parametrize("path", ["/api/brands", "/api/mentions", "/api/demo/sample-data", "/auth/me",
-                                  "/visibility/brands/x/summary"])
+@pytest.mark.parametrize("path", ["/brands", "/auth/me", "/visibility/brands/x/summary"])
 def test_requires_login(client, path):
     assert client.get(path).status_code == 401
-
-
-def test_ml_requires_login(client):
-    assert client.post("/ml/analyze/sentiment", json={"text": "hi"}).status_code == 401
 
 
 def test_login_failures(client):
@@ -26,10 +21,10 @@ def test_login_failures(client):
 
 def test_token_and_api_key(client, admin_headers):
     assert client.get("/auth/me", headers=admin_headers).json()["role"] == "admin"
-    assert client.get("/api/brands", headers=admin_headers).status_code == 200
-    assert client.get("/api/brands", headers={"X-API-Key": "test-service-key-123456"}).status_code == 200
-    assert client.get("/api/brands", headers={"X-API-Key": "wrong"}).status_code == 401
-    assert client.get("/api/brands", headers={"Authorization": "Bearer garbage"}).status_code == 401
+    assert client.get("/brands", headers=admin_headers).status_code == 200
+    assert client.get("/brands", headers={"X-API-Key": "test-service-key-123456"}).status_code == 200
+    assert client.get("/brands", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/brands", headers={"Authorization": "Bearer garbage"}).status_code == 401
 
 
 def test_roles_and_deactivation(client, admin_headers):
@@ -50,6 +45,10 @@ def test_roles_and_deactivation(client, admin_headers):
 
 
 def test_input_limits(client, admin_headers):
-    r = client.post("/ml/analyze/sentiment", headers=admin_headers, json={"text": "a" * 20001})
-    assert r.status_code == 413
-    assert client.get("/crisis-alerts?threshold=5", headers=admin_headers).status_code == 422
+    assert client.post("/brands", headers=admin_headers, json={"name": "a" * 201}).status_code == 422
+    assert client.post("/auth/session", json={"email": "a@example.com", "password": "x" * 300}).status_code == 422
+
+
+def test_removed_legacy_routes_are_gone(client, admin_headers):
+    for path in ("/api/mentions", "/ml/status", "/crisis-alerts", "/sentiment-overview"):
+        assert client.get(path, headers=admin_headers).status_code == 404, path

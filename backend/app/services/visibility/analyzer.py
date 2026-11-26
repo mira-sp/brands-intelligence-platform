@@ -58,6 +58,76 @@ def detect_mentions(text: str, brand_names: Sequence[str], competitors: Sequence
     )
 
 
+# "1. Foo", "2) Foo", "- Foo", "* Foo", "• Foo", "### 3. Foo"
+_LIST_ITEM = re.compile(
+    r"^(?P<indent>[ \t]*)(?:#{1,6}[ \t]*)?(?P<marker>\d{1,2}[.)]|[-*•–])[ \t]+(?P<body>\S.*)$")
+
+
+def _indent(m: re.Match) -> int:
+    return len(m.group("indent").expandtabs(4))
+
+
+def _list_blocks(text: str) -> List[List[str]]:
+    """The top-level items of each separate list in the text.
+
+    A list ends at an unindented line of normal text ("Top picks:") or when the marker style
+    changes at the top level (bullets, then a numbered list). Nested bullets are dropped, so
+    sub-points about one option don't push the next options down.
+    """
+    blocks: List[List[re.Match]] = []
+    current: List[re.Match] = []
+    for line in text.splitlines():
+        m = _LIST_ITEM.match(line)
+        if m:
+            if current:
+                top = min(_indent(x) for x in current)
+                numbered = current[0].group("marker")[0].isdigit()
+                if _indent(m) <= top and m.group("marker")[0].isdigit() != numbered:
+                    blocks.append(current)
+                    current = []
+            current.append(m)
+        elif current and line.strip() and not line[:1].isspace():
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+
+    result = []
+    for block in blocks:
+        top = min(_indent(x) for x in block)
+        result.append([x.group("body") for x in block if _indent(x) == top])
+    return result
+
+
+def detect_list_rank(text: str, brand_names: Sequence[str]) -> Optional[int]:
+    """1-based position of the brand in the first list that names it, or None.
+
+    Each list is counted on its own, so a short "consider price, support" list before the
+    actual recommendations doesn't push the brand down.
+    """
+    for items in _list_blocks(text):
+        for i, body in enumerate(items, 1):
+            if _first_position(body, brand_names) is not None:
+                return i
+    return None
+
+
+_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+", re.IGNORECASE)
+
+
+def extract_urls(text: str, limit: int = 20) -> List[str]:
+    """Links that appear in a pasted answer (e.g. Perplexity citations), de-duplicated, in order."""
+    seen: List[str] = []
+    for m in _URL.finditer(text):
+        # Trailing punctuation and Markdown emphasis ("**https://x.example**") aren't part of the link
+        url = m.group(0).rstrip(".,;:!?*_~`")
+        if url.split("://", 1)[1] and url not in seen:
+            seen.append(url)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
 # ---------------------------------------------------------------------------
 # LLM judge (structured output)
 # ---------------------------------------------------------------------------

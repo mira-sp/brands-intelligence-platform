@@ -1,6 +1,7 @@
 // frontend/app/layout.tsx
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { Providers } from "../src/components/app/Providers";
 import "../src/globals.css";
 
 const ui = Geist({ variable: "--font-ui", subsets: ["latin"] });
@@ -14,7 +15,9 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className={`${ui.variable} ${code.variable} antialiased`}>{children}</body>
+      <body className={`${ui.variable} ${code.variable} antialiased`}>
+        <Providers>{children}</Providers>
+      </body>
     </html>
   );
 }

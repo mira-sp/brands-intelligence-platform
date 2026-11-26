@@ -4,7 +4,7 @@ import { ArrowUpRight, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { Run } from '../../services/visibility';
-import { hostname, providerColor, providerLabel, safeHref, visibilityApi } from '../../services/visibility';
+import { api, hostname, providerColor, providerLabel, safeHref } from '../../services/visibility';
 
 export interface DrawerTarget {
   promptId: string;
@@ -15,7 +15,7 @@ export interface DrawerTarget {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Renders answer text: strips markdown bold, highlights the brand, underlines competitors. */
-function AnswerText({ text, brandNames, competitors }: { text: string; brandNames: string[]; competitors: string[] }) {
+export function AnswerText({ text, brandNames, competitors }: { text: string; brandNames: string[]; competitors: string[] }) {
   const names = [...brandNames, ...competitors].filter(Boolean).sort((a, b) => b.length - a.length);
   const clean = text.replace(/\*\*(.+?)\*\*/g, '$1');
   if (!names.length) return <p className="whitespace-pre-line">{clean}</p>;
@@ -70,8 +70,8 @@ export function AnswerDrawer({
     let cancelled = false;
     setRuns(null);
     setSelected(0);
-    visibilityApi
-      .runs(brandId, target.promptId, target.provider, 16)
+    api
+      .runs(brandId, { promptId: target.promptId, provider: target.provider, limit: 16 })
       .then((r) => !cancelled && setRuns(r))
       .catch(() => !cancelled && setRuns([]));
     return () => {
@@ -168,7 +168,7 @@ export function AnswerDrawer({
                     </div>
                     <div>
                       <dt className="label">Recommended</dt>
-                      <dd className="mt-1 text-sm">{run.recommended ? 'Yes' : 'No'}</dd>
+                      <dd className="mt-1 text-sm">{run.recommended === null ? '–' : run.recommended ? 'Yes' : 'No'}</dd>
                     </div>
                   </dl>
 

@@ -1,11 +1,14 @@
 # backend/app/api/visibility.py
 """AI visibility monitor API."""
+import difflib
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +17,7 @@ from ..core.database import get_db
 from ..core.security import require_role, require_user
 from ..models.brand import Brand
 from ..models.visibility import TrackedPrompt, VisibilityConfig, VisibilityRun
+from ..services.visibility.analyzer import detect_list_rank, detect_mentions, extract_urls
 from ..services.visibility.runner import run_brand
 
 router = APIRouter(prefix="/visibility", tags=["AI Visibility"], dependencies=[Depends(require_user)])
@@ -51,32 +55,121 @@ class ConfigIn(BaseModel):
         return _clean_names(v, "competitors")
 
 
+def _clean_prompt(v: str) -> str:
+    v = v.strip()
+    if not 5 <= len(v) <= 500:
+        raise ValueError("Question must be 5-500 characters")
+    return v
+
+
 class PromptIn(BaseModel):
     text: str
 
     @field_validator("text")
     @classmethod
     def _text(cls, v: str) -> str:
-        v = v.strip()
-        if not 5 <= len(v) <= 500:
-            raise ValueError("Prompt must be 5-500 characters")
-        return v
+        return _clean_prompt(v)
+
+
+class PromptPatch(BaseModel):
+    text: Optional[str] = None
+    is_active: Optional[bool] = None
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else _clean_prompt(v)
 
 
 class PromptOut(BaseModel):
     id: str
     text: str
     is_active: bool
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
 
 
+MANUAL_MODEL = "manual"  # marks answers pasted in by a person (free mode)
+_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9 ._-]{0,39}$")
+
+
+class ImportAnswer(BaseModel):
+    provider: str
+    text: str
+    sources: List[str] = []
+
+    @field_validator("provider")
+    @classmethod
+    def _provider(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not _PROVIDER_RE.match(v):
+            raise ValueError("Assistant name: 1-40 letters, digits, spaces, '.', '_' or '-'")
+        return v
+
+    @field_validator("text")
+    @classmethod
+    def _answer(cls, v: str) -> str:
+        v = v.strip()
+        if not 20 <= len(v) <= 20000:
+            raise ValueError("Answer must be 20-20000 characters")
+        return v
+
+    @field_validator("sources")
+    @classmethod
+    def _sources(cls, v: List[str]) -> List[str]:
+        out = []
+        for url in v[:20]:
+            url = url.strip()
+            if url and len(url) <= 500 and urlparse(url).scheme in ("http", "https") and urlparse(url).netloc:
+                out.append(url)
+        return out
+
+
+class ImportIn(BaseModel):
+    prompt_id: str
+    asked_at: Optional[datetime] = None
+    answers: List[ImportAnswer] = Field(min_length=1, max_length=10)
+
+    @field_validator("asked_at")
+    @classmethod
+    def _asked_at(cls, v: Optional[datetime]) -> Optional[datetime]:
+        if v is None:
+            return None
+        v = v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+        now = datetime.now(timezone.utc)
+        if v > now + timedelta(minutes=5):
+            raise ValueError("Date can't be in the future")
+        if v < now - timedelta(days=730):
+            raise ValueError("Date can't be more than two years ago")
+        return v
+
+
 async def _get_brand(db: AsyncSession, brand_id: str) -> Brand:
-    brand = (await db.execute(select(Brand).where(Brand.id == brand_id))).scalar_one_or_none()
+    """Active brands only: an archived brand can't be read, edited or run."""
+    brand = (await db.execute(
+        select(Brand).where(Brand.id == brand_id, Brand.is_active.is_(True)))).scalar_one_or_none()
     if not brand:
         raise HTTPException(status_code=404, detail="Brand not found")
     return brand
+
+
+async def _get_prompt(db: AsyncSession, brand_id: str, prompt_id: str) -> TrackedPrompt:
+    prompt = (await db.execute(
+        select(TrackedPrompt).where(TrackedPrompt.id == prompt_id, TrackedPrompt.brand_id == brand_id)
+    )).scalar_one_or_none()
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return prompt
+
+
+async def _check_prompt_limit(db: AsyncSession, brand_id: str) -> None:
+    count = (await db.execute(
+        select(func.count(TrackedPrompt.id)).where(TrackedPrompt.brand_id == brand_id, TrackedPrompt.is_active.is_(True))
+    )).scalar()
+    if count >= settings.visibility_max_prompts:
+        raise HTTPException(status_code=400, detail=f"At most {settings.visibility_max_prompts} active questions per brand")
 
 
 # --- Configuration -----------------------------------------------------------
@@ -114,11 +207,7 @@ async def list_prompts(brand_id: str, db: AsyncSession = Depends(get_db)):
 @router.post("/brands/{brand_id}/prompts", response_model=PromptOut, status_code=201, dependencies=[Depends(_editor)])
 async def add_prompt(brand_id: str, body: PromptIn, db: AsyncSession = Depends(get_db)):
     await _get_brand(db, brand_id)
-    count = (await db.execute(
-        select(func.count(TrackedPrompt.id)).where(TrackedPrompt.brand_id == brand_id, TrackedPrompt.is_active.is_(True))
-    )).scalar()
-    if count >= settings.visibility_max_prompts:
-        raise HTTPException(status_code=400, detail=f"At most {settings.visibility_max_prompts} active prompts per brand")
+    await _check_prompt_limit(db, brand_id)
     prompt = TrackedPrompt(brand_id=brand_id, text=body.text)
     db.add(prompt)
     await db.commit()
@@ -128,12 +217,98 @@ async def add_prompt(brand_id: str, body: PromptIn, db: AsyncSession = Depends(g
 
 @router.delete("/brands/{brand_id}/prompts/{prompt_id}", status_code=204, dependencies=[Depends(_editor)])
 async def deactivate_prompt(brand_id: str, prompt_id: str, db: AsyncSession = Depends(get_db)):
-    prompt = (await db.execute(
-        select(TrackedPrompt).where(TrackedPrompt.id == prompt_id, TrackedPrompt.brand_id == brand_id)
-    )).scalar_one_or_none()
-    if not prompt:
-        raise HTTPException(status_code=404, detail="Prompt not found")
+    prompt = await _get_prompt(db, brand_id, prompt_id)
     prompt.is_active = False  # keep history; runs still reference it
+    await db.commit()
+
+
+def _is_small_fix(old: str, new: str) -> bool:
+    """Typo-level change: the two texts are at least 90% alike."""
+    return difflib.SequenceMatcher(None, old.casefold(), new.casefold()).ratio() >= 0.9
+
+
+@router.patch("/brands/{brand_id}/prompts/{prompt_id}", response_model=PromptOut, dependencies=[Depends(_editor)])
+async def update_prompt(brand_id: str, prompt_id: str, body: PromptPatch, db: AsyncSession = Depends(get_db)):
+    """Reword a question or restore a removed one.
+
+    Small fixes (typos, punctuation) keep the question's history. A real rewording of a
+    question that already has answers becomes a new question, and the old one is removed,
+    so answers to different questions are never counted together. The new one is returned.
+    """
+    prompt = await _get_prompt(db, brand_id, prompt_id)
+    if body.is_active and not prompt.is_active:
+        await _check_prompt_limit(db, brand_id)
+    if body.text is not None and body.text != prompt.text:
+        has_answers = (await db.execute(
+            select(VisibilityRun.id).where(VisibilityRun.prompt_id == prompt.id).limit(1))).first()
+        if has_answers and not _is_small_fix(prompt.text, body.text):
+            replacement = TrackedPrompt(brand_id=brand_id, text=body.text,
+                                        is_active=prompt.is_active if body.is_active is None else body.is_active)
+            prompt.is_active = False
+            db.add(replacement)
+            await db.commit()
+            await db.refresh(replacement)
+            return replacement
+        prompt.text = body.text
+    if body.is_active is not None:
+        prompt.is_active = body.is_active
+    await db.commit()
+    await db.refresh(prompt)
+    return prompt
+
+
+# --- Free mode: import answers copied from the assistants' own apps ----------
+
+@router.post("/brands/{brand_id}/import", status_code=201, dependencies=[Depends(_editor)])
+async def import_answers(brand_id: str, body: ImportIn, db: AsyncSession = Depends(get_db)):
+    """Store answers someone pasted in, analysed with the free rule-based checks only.
+
+    Mentions, competitors, list position and links are detected; tone, recommendation and
+    claims need the AI judge and stay empty.
+    """
+    brand = await _get_brand(db, brand_id)
+    await _get_prompt(db, brand_id, body.prompt_id)
+    cfg = await db.get(VisibilityConfig, brand_id)
+    aliases = list(cfg.aliases) if cfg else []
+    competitors = list(cfg.competitors) if cfg else []
+    names = [brand.name, *aliases]
+    asked_at = body.asked_at or datetime.now(timezone.utc)
+
+    runs = []
+    for a in body.answers:
+        detection = detect_mentions(a.text, names, competitors)
+        urls = list(dict.fromkeys([*a.sources, *extract_urls(a.text)]))[:20]
+        run = VisibilityRun(
+            brand_id=brand_id, prompt_id=body.prompt_id, provider=a.provider, model=MANUAL_MODEL,
+            web_search=False, answer_text=a.text,
+            sources=[{"url": u, "title": urlparse(u).netloc} for u in urls],
+            brand_mentioned=detection.brand_mentioned, mention_order=detection.mention_order,
+            competitors_mentioned=detection.competitors_mentioned,
+            list_rank=detect_list_rank(a.text, names) if detection.brand_mentioned else None,
+            # Unknown without the judge, except that an answer that never names the brand can't recommend it
+            recommended=None if detection.brand_mentioned else False,
+            sentiment=None if detection.brand_mentioned else "not_mentioned",
+            sentiment_score=None if detection.brand_mentioned else 0.0,
+            claims=[], created_at=asked_at,
+        )
+        db.add(run)
+        runs.append(run)
+    await db.commit()
+    return [{
+        "id": r.id, "provider": r.provider, "brand_mentioned": r.brand_mentioned, "list_rank": r.list_rank,
+        "competitors_mentioned": r.competitors_mentioned, "sources": len(r.sources),
+    } for r in runs]
+
+
+@router.delete("/brands/{brand_id}/runs/{run_id}", status_code=204, dependencies=[Depends(_editor)])
+async def delete_run(brand_id: str, run_id: str, db: AsyncSession = Depends(get_db)):
+    """Remove a stored answer, e.g. one that was pasted in by mistake."""
+    run = (await db.execute(
+        select(VisibilityRun).where(VisibilityRun.id == run_id, VisibilityRun.brand_id == brand_id)
+    )).scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Answer not found")
+    await db.delete(run)
     await db.commit()
 
 
@@ -198,6 +373,8 @@ async def summary(brand_id: str, days: int = Query(30, ge=1, le=365), db: AsyncS
 
     sources = Counter(s["url"] for r in runs for s in (r.sources or []) if s.get("url"))
     ranks = [r.list_rank for r in mentioned if r.list_rank]
+    judged = [r for r in runs if r.recommended is not None and r.model != MANUAL_MODEL]
+    scores = [r.sentiment_score for r in mentioned if r.sentiment_score is not None]
 
     return {
         "brand_id": brand_id,
@@ -206,10 +383,11 @@ async def summary(brand_id: str, days: int = Query(30, ge=1, le=365), db: AsyncS
         "mention_rate": rate(len(mentioned), total),
         # Same-length window right before this one, for "up/down x points" comparisons
         "previous_mention_rate": rate(sum(1 for r in previous if r.brand_mentioned), len(previous)),
-        "recommendation_rate": rate(sum(1 for r in runs if r.recommended), total),
+        # Only answers the AI judge rated; pasted-in answers have no verdict
+        "recommendation_rate": rate(sum(1 for r in judged if r.recommended), len(judged)),
         "avg_list_rank": round(sum(ranks) / len(ranks), 2) if ranks else None,
-        "sentiment": dict(Counter(r.sentiment for r in mentioned)),
-        "avg_sentiment_score": round(sum(r.sentiment_score or 0 for r in mentioned) / len(mentioned), 3) if mentioned else None,
+        "sentiment": dict(Counter(r.sentiment for r in mentioned if r.sentiment)),
+        "avg_sentiment_score": round(sum(scores) / len(scores), 3) if scores else None,
         "by_provider": {p: {**v, "mention_rate": rate(v["mentioned"], v["runs"])} for p, v in per_provider.items()},
         "share_of_voice": {name: rate(n, voice_total) for name, n in voice.most_common()},
         "top_sources": [{"url": u, "count": n} for u, n in sources.most_common(10)],

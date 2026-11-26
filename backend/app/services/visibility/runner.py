@@ -67,9 +67,10 @@ async def run_brand(brand_id: str, providers: Optional[Sequence[AssistantProvide
     judge = judge or judge_answer
 
     async with AsyncSessionLocal() as session:
-        brand = (await session.execute(select(Brand).where(Brand.id == brand_id))).scalar_one_or_none()
+        brand = (await session.execute(
+            select(Brand).where(Brand.id == brand_id, Brand.is_active.is_(True)))).scalar_one_or_none()
         if not brand:
-            raise ValueError(f"Brand {brand_id} not found")
+            raise ValueError(f"Brand {brand_id} not found or archived")
         config = (await session.execute(
             select(VisibilityConfig).where(VisibilityConfig.brand_id == brand_id))).scalar_one_or_none()
         prompts = (await session.execute(
@@ -95,7 +96,10 @@ async def run_brand(brand_id: str, providers: Optional[Sequence[AssistantProvide
 async def run_all_brands() -> int:
     async with AsyncSessionLocal() as session:
         brand_ids = (await session.execute(
-            select(TrackedPrompt.brand_id).where(TrackedPrompt.is_active.is_(True)).distinct()
+            select(TrackedPrompt.brand_id)
+            .join(Brand, Brand.id == TrackedPrompt.brand_id)
+            .where(TrackedPrompt.is_active.is_(True), Brand.is_active.is_(True))
+            .distinct()
         )).scalars().all()
     total = 0
     for brand_id in brand_ids:

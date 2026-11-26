@@ -2,11 +2,21 @@
 import { apiService } from './api';
 
 export type Sentiment = 'positive' | 'neutral' | 'negative' | 'not_mentioned';
+export type Role = 'admin' | 'analyst' | 'viewer';
+
+export interface Me {
+  id: string;
+  email: string;
+  role: Role;
+}
 
 export interface BrandRef {
   id: string;
   name: string;
   industry: string | null;
+  website: string | null;
+  is_active: boolean;
+  created_at: string | null;
 }
 
 export interface ProviderStats {
@@ -50,9 +60,15 @@ export interface MatrixCell {
   last_sentiment: Sentiment | null;
 }
 
+export interface MatrixRow {
+  prompt_id: string;
+  text: string;
+  cells: Record<string, MatrixCell | null>;
+}
+
 export interface Matrix {
   providers: string[];
-  rows: { prompt_id: string; text: string; cells: Record<string, MatrixCell | null> }[];
+  rows: MatrixRow[];
 }
 
 export interface Run {
@@ -81,35 +97,114 @@ export interface VisibilityConfig {
   competitors: string[];
 }
 
-async function get<T>(path: string): Promise<T> {
-  const response = await apiService.request(path);
-  if (response.status === 401) throw new UnauthorizedError();
-  if (!response.ok) throw new Error(`Request failed (${response.status})`);
-  return response.json();
+export interface Question {
+  id: string;
+  text: string;
+  is_active: boolean;
+  created_at: string | null;
 }
 
-export class UnauthorizedError extends Error {
-  constructor() {
-    super('Not signed in');
+export interface ImportResult {
+  id: string;
+  provider: string;
+  brand_mentioned: boolean;
+  list_rank: number | null;
+  competitors_mentioned: string[];
+  sources: number;
+}
+
+export interface UserAccount {
+  id: string;
+  email: string;
+  role: Role;
+  is_active: boolean;
+}
+
+/* ---- Transport ---- */
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
   }
 }
 
-const enc = encodeURIComponent;
+/** FastAPI errors: {"detail": "text"} or {"detail": [{"msg": "...", "loc": [...]}]} */
+async function errorMessage(response: Response): Promise<string> {
+  try {
+    const body = await response.json();
+    if (typeof body.detail === 'string') return body.detail;
+    if (Array.isArray(body.detail) && body.detail.length) {
+      return body.detail.map((d: { msg?: string }) => (d.msg ?? '').replace(/^Value error, /, '')).join(' · ');
+    }
+  } catch {
+    /* not JSON */
+  }
+  return `Request failed (${response.status})`;
+}
 
-export const visibilityApi = {
-  me: () => get<{ id: string; email: string; role: string }>('/auth/me'),
-  brands: () => get<BrandRef[]>('/api/brands'),
-  config: (brandId: string) => get<VisibilityConfig>(`/visibility/brands/${enc(brandId)}/config`),
-  summary: (brandId: string, days: number) => get<Summary>(`/visibility/brands/${enc(brandId)}/summary?days=${days}`),
-  trend: (brandId: string, days: number) => get<Trend>(`/visibility/brands/${enc(brandId)}/trend?days=${days}`),
-  matrix: (brandId: string, days: number) => get<Matrix>(`/visibility/brands/${enc(brandId)}/matrix?days=${days}`),
-  runs: (brandId: string, promptId: string, provider: string, limit = 12) =>
-    get<Run[]>(
-      `/visibility/brands/${enc(brandId)}/runs?prompt_id=${enc(promptId)}&provider=${enc(provider)}&limit=${limit}`,
-    ),
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await apiService.request(path, init);
+  if (!response.ok) throw new ApiError(response.status, await errorMessage(response));
+  return (response.status === 204 ? undefined : await response.json()) as T;
+}
+
+const json = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+const enc = encodeURIComponent;
+const vb = (brandId: string) => `/visibility/brands/${enc(brandId)}`;
+
+export const api = {
+  me: () => call<Me>('/auth/me'),
+
+  brands: () => call<BrandRef[]>('/brands'),
+  createBrand: (b: { name: string; industry?: string | null; website?: string | null }) =>
+    call<BrandRef>('/brands', json('POST', b)),
+  updateBrand: (id: string, b: { name?: string; industry?: string | null; website?: string | null }) =>
+    call<BrandRef>(`/brands/${enc(id)}`, json('PATCH', b)),
+  archiveBrand: (id: string) => call<void>(`/brands/${enc(id)}`, { method: 'DELETE' }),
+
+  config: (brandId: string) => call<VisibilityConfig>(`${vb(brandId)}/config`),
+  saveConfig: (brandId: string, c: { aliases: string[]; competitors: string[] }) =>
+    call<VisibilityConfig>(`${vb(brandId)}/config`, json('PUT', c)),
+
+  questions: (brandId: string) => call<Question[]>(`${vb(brandId)}/prompts`),
+  addQuestion: (brandId: string, text: string) => call<Question>(`${vb(brandId)}/prompts`, json('POST', { text })),
+  updateQuestion: (brandId: string, id: string, patch: { text?: string; is_active?: boolean }) =>
+    call<Question>(`${vb(brandId)}/prompts/${enc(id)}`, json('PATCH', patch)),
+  removeQuestion: (brandId: string, id: string) =>
+    call<void>(`${vb(brandId)}/prompts/${enc(id)}`, { method: 'DELETE' }),
+
+  importAnswers: (
+    brandId: string,
+    body: { prompt_id: string; asked_at?: string; answers: { provider: string; text: string }[] },
+  ) => call<ImportResult[]>(`${vb(brandId)}/import`, json('POST', body)),
+  deleteRun: (brandId: string, runId: string) => call<void>(`${vb(brandId)}/runs/${enc(runId)}`, { method: 'DELETE' }),
+
+  summary: (brandId: string, days: number) => call<Summary>(`${vb(brandId)}/summary?days=${days}`),
+  trend: (brandId: string, days: number) => call<Trend>(`${vb(brandId)}/trend?days=${days}`),
+  matrix: (brandId: string, days: number) => call<Matrix>(`${vb(brandId)}/matrix?days=${days}`),
+  runs: (brandId: string, opts: { promptId?: string; provider?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams({ limit: String(opts.limit ?? 50) });
+    if (opts.promptId) q.set('prompt_id', opts.promptId);
+    if (opts.provider) q.set('provider', opts.provider);
+    return call<Run[]>(`${vb(brandId)}/runs?${q}`);
+  },
+
+  users: () => call<UserAccount[]>('/auth/users'),
+  createUser: (u: { email: string; password: string; role: Role }) => call<UserAccount>('/auth/users', json('POST', u)),
+  deactivateUser: (id: string) => call<UserAccount>(`/auth/users/${enc(id)}/deactivate`, { method: 'POST' }),
 };
 
 /* ---- Presentation helpers shared by the components ---- */
+
+export const KNOWN_PROVIDERS = ['chatgpt', 'claude', 'gemini', 'perplexity'] as const;
 
 export const PROVIDER_LABEL: Record<string, string> = {
   chatgpt: 'ChatGPT',
@@ -118,14 +213,25 @@ export const PROVIDER_LABEL: Record<string, string> = {
   perplexity: 'Perplexity',
 };
 
+/** Where to ask each assistant for free, for the paste-in flow */
+export const PROVIDER_URL: Record<string, string> = {
+  chatgpt: 'https://chatgpt.com/',
+  claude: 'https://claude.ai/new',
+  gemini: 'https://gemini.google.com/app',
+  perplexity: 'https://www.perplexity.ai/',
+};
+
 /** Fixed colour per assistant (never by rank) - CSS variables defined in globals.css */
 export const providerColor = (p: string) =>
-  ['chatgpt', 'claude', 'gemini', 'perplexity'].includes(p) ? `var(--s-${p})` : 'var(--ink-3)';
+  (KNOWN_PROVIDERS as readonly string[]).includes(p) ? `var(--s-${p})` : 'var(--ink-3)';
 
-export const providerLabel = (p: string) => PROVIDER_LABEL[p] ?? p;
+export const providerLabel = (p: string) => PROVIDER_LABEL[p] ?? p.replace(/\b\w/g, (c) => c.toUpperCase());
 
 export const pct = (v: number | null | undefined, digits = 0) =>
   v === null || v === undefined ? '–' : `${(v * 100).toFixed(digits)}%`;
+
+export const fmtDate = (iso: string, withYear = false) =>
+  new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(withYear ? { year: 'numeric' } : {}) });
 
 export const hostname = (url: string) => {
   try {

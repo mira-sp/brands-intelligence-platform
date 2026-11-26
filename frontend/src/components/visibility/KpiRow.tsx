@@ -71,7 +71,12 @@ export function KpiRow({ summary, trend, days }: { summary: Summary; trend: Tren
         <Sparkline values={weekly} color="var(--ink)" active={active} onActive={setActive} label="Weekly mention rate" height={36} />
       </Kpi>
 
-      <Kpi i={1} label="Recommended" value={pct(summary.recommendation_rate)} foot="of all answers recommend the brand">
+      <Kpi
+        i={1}
+        label="Recommended"
+        value={pct(summary.recommendation_rate)}
+        foot={summary.recommendation_rate === null ? 'needs answers rated by the AI judge' : 'of rated answers recommend the brand'}
+      >
         <Meter value={summary.recommendation_rate ?? 0} />
       </Kpi>
 
@@ -84,7 +89,7 @@ export function KpiRow({ summary, trend, days }: { summary: Summary; trend: Tren
         <RankDots rank={summary.avg_list_rank} />
       </Kpi>
 
-      <Kpi i={3} label="Positive tone" value={pct(positive)} foot={`of ${toneTotal} answers that name the brand`}>
+      <Kpi i={3} label="Positive tone" value={pct(positive)} foot={toneTotal ? `of ${toneTotal} rated answers that name the brand` : 'needs answers rated by the AI judge'}>
         {toneTotal > 0 && (
           <div
             className="flex h-1.5 w-full gap-[2px] overflow-hidden rounded-full"

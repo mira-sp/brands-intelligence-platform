@@ -1,7 +1,7 @@
 # backend/app/core/config.py
 import logging
 import secrets
-from typing import List
+from typing import List, Optional
 
 from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # JWT signing key. Required when DEBUG=false; in debug a random per-process key is used.
     secret_key: str = ""
     access_token_expire_minutes: int = 30
+    # Browser sessions (httpOnly cookie set by POST /auth/session)
+    session_expire_minutes: int = 480
+    # Send the session cookie over HTTPS only. Defaults to on unless DEBUG=true.
+    session_cookie_secure: Optional[bool] = None
     database_url: str = "sqlite+aiosqlite:///./brand_intelligence.db"
 
     # Service-to-service API key (header: X-API-Key). Grants the "admin" role. Optional.
@@ -39,22 +43,7 @@ class Settings(BaseSettings):
     # Rate limiting (requests per minute per client IP, per process)
     rate_limit_enabled: bool = True
     rate_limit_default_per_minute: int = 120
-    rate_limit_ml_per_minute: int = 30
     rate_limit_login_per_minute: int = 10
-
-    # Optional services
-    redis_url: str = "redis://localhost:6379/0"
-    elasticsearch_url: str = "http://localhost:9200"
-    clickhouse_url: str = "http://localhost:8123"
-    use_redis: bool = True
-
-    # API Keys
-    news_api_key: str = ""
-    googlenews_query: str = ""
-
-    # ML Models
-    sentiment_model_path: str = "./ml/models/sentiment_model"
-    crisis_model_path: str = "./ml/models/crisis_model"
 
     # AI visibility monitor
     # Optional: without it the Anthropic SDK falls back to the ANTHROPIC_API_KEY env var / `ant` profile
@@ -64,10 +53,6 @@ class Settings(BaseSettings):
     visibility_web_search: bool = True                # mimic assistants that browse the web
     visibility_max_prompts: int = 50                  # per brand - every prompt costs credits per run
     visibility_concurrency: int = 4
-
-    # Input limits (DoS protection for ML endpoints)
-    max_text_length: int = 10_000
-    max_batch_size: int = 100
 
     @field_validator("secret_key")
     @classmethod
@@ -89,9 +74,15 @@ class Settings(BaseSettings):
     def auth_bypass(self) -> bool:
         return self.debug and self.auth_disabled
 
+    @property
+    def cookie_secure(self) -> bool:
+        return (not self.debug) if self.session_cookie_secure is None else self.session_cookie_secure
+
     class Config:
         env_file = ".env"
         env_file_encoding = 'utf-8'
+        # Older .env files still carry settings of removed features (REDIS_URL, NEWS_API_KEY, ...)
+        extra = 'ignore'
 
 
 settings = Settings()
